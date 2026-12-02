@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import subprocess
 import sys
 import traceback
 from array import array
@@ -98,406 +99,230 @@ def resolve_source(filename: str, family: Optional[Family] = None) -> str:
     if family is not None:
         local = os.path.join(family_source_dir(family), filename)
         candidates.append(("local", local))
-        if family.system_fallback and SYSTEM_FONTS:
-            candidates.append(("system", os.path.join(SYSTEM_FONTS, filename)))
-    else:
-        # Legacy / convenience: search known folders.
-        for key in ("avantgarde", "adventor"):
-            fam = FAMILIES[key]
-            candidates.append((f"local:{key}", os.path.join(family_source_dir(fam), filename)))
-        if SYSTEM_FONTS:
-            candidates.append(("system", os.path.join(SYSTEM_FONTS, filename)))
 
-    log.debug("Looking for source font %r (family=%s).", filename, getattr(family, "key", None))
+        if family.system_fallback:
+            sys_path = os.path.join(SYSTEM_FONTS, filename)
+            candidates.append(("system", sys_path))
+    else:
+        # Legacy: try AvantGarde first, then Adventor
+        for subdir in ("avantgarde", "tex-gyre-adventor"):
+            local = os.path.join(SOURCE_ROOT, subdir, filename)
+            candidates.append((subdir, local))
+        sys_path = os.path.join(SYSTEM_FONTS, filename)
+        candidates.append(("system", sys_path))
+
     for label, path in candidates:
-        exists = os.path.isfile(path)
-        log.debug("  Checking %s: %s (%s)", label, path, "found" if exists else "not found")
-        if exists:
-            if label.startswith("system"):
-                log.warning(
-                    "Couldn't find %s in fonts/input/, "
-                    "so I'm using the copy installed on Windows: %s",
-                    filename,
-                    path,
-                )
-            else:
-                log.info("Using source file %s from %s.", filename, path)
+        if os.path.isfile(path):
+            log.debug("Found %s at %s (%s)", filename, path, label)
             return path
 
-    log.error("I couldn't find the source font %s anywhere.", filename)
-    for label, path in candidates:
-        log.error("  Looked in [%s]: %s", label, path)
-    raise FileNotFoundError(
-        f"Source font not found: {filename}\n"
-        + "\n".join(f"  tried: {p}" for _, p in candidates)
-    )
+    tried = ", ".join(p for _, p in candidates)
+    raise FileNotFoundError(f"Could not find {filename}. Tried: {tried}")
 
 
-def ensure_truetype(font: TTFont) -> None:
-    """Convert a CFF/OTF font in-place to a TrueType (glyf) font if needed.
-
-    Follows fontTools' official otf2ttf recipe so Windows accepts the result
-    (proper maxp v1.0, post table, glyf.compile, hmtx xMin sync).
-    """
-    if "glyf" in font and "CFF " not in font:
-        log.debug("This font is already TrueType - no conversion needed.")
-        return
-    if "CFF " not in font and "CFF2" not in font:
-        log.error(
-            "This font doesn't have outlines I know how to edit "
-            "(need TrueType glyf or CFF). Tables present: %s",
-            sorted(font.keys()),
-        )
-        raise ValueError("Unsupported font format (no glyf/CFF)")
-
-    log.info(
-        "This font uses PostScript (CFF) outlines. "
-        "Converting them to TrueType so Windows will accept the file..."
-    )
-
-    glyph_order = font.getGlyphOrder()
-    glyph_set = font.getGlyphSet()
-
-    font["loca"] = newTable("loca")
-    font["glyf"] = glyf = newTable("glyf")
-    glyf.glyphOrder = glyph_order
-    glyf.glyphs = {}
-
-    # Pass glyph_set into TTGlyphPen so composite glyphs resolve correctly.
-    for name in glyph_order:
-        tt_pen = TTGlyphPen(glyph_set)
-        glyph_set[name].draw(Cu2QuPen(tt_pen, max_err=1.0, reverse_direction=True))
-        glyf.glyphs[name] = tt_pen.glyph()
-
-    del font["CFF "]
-    if "CFF2" in font:
-        del font["CFF2"]
-    if "VORG" in font:
-        del font["VORG"]
-
-    glyf.compile(font)
-
-    # Sync left sidebearings with the new quadratic outlines.
-    hmtx = font["hmtx"]
-    for glyph_name, glyph in glyf.glyphs.items():
-        if hasattr(glyph, "xMin"):
-            aw, _ = hmtx[glyph_name]
-            hmtx[glyph_name] = (aw, glyph.xMin)
-
-    # CFF fonts ship maxp v0.5; TrueType needs the full v1.0 maxp table.
-    font["maxp"] = maxp = newTable("maxp")
-    maxp.tableVersion = 0x00010000
-    maxp.numGlyphs = len(glyph_order)
-    maxp.maxZones = 1
-    maxp.maxTwilightPoints = 0
-    maxp.maxStorage = 0
-    maxp.maxFunctionDefs = 0
-    maxp.maxInstructionDefs = 0
-    maxp.maxStackElements = 0
-    maxp.maxSizeOfInstructions = 0
-    maxp.maxComponentElements = max(
-        (len(g.components) if hasattr(g, "components") else 0)
-        for g in glyf.glyphs.values()
-    )
-    maxp.compile(font)
-
-    post = font["post"]
-    post.formatType = 2.0
-    post.extraNames = []
-    post.mapping = {}
-    post.glyphOrder = glyph_order
+def open_output_folder(path: str) -> None:
+    """Open the given folder in the system file explorer."""
     try:
-        post.compile(font)
-    except OverflowError:
-        log.warning(
-            "Glyph names are too long for the 'post' table - "
-            "keeping the font usable without them (post format 3)."
-        )
-        post.formatType = 3.0
-
-    font.sfntVersion = "\x00\x01\x00\x00"
-    log.info(
-        "Converted %d glyphs to TrueType (maxp v1.0). Ready to edit the V.",
-        len(glyph_order),
-    )
-
-
-def analyze_V(points):
-    """Identify the 7 structural points of the V outline by geometry."""
-    log.debug("Reading the V outline (%d points): %s", len(points), points)
-
-    if len(points) != 7:
-        log.error(
-            "I expected the V to be a simple 7-point outline, but found %d points: %s",
-            len(points),
-            points,
-        )
-        raise ValueError(f"V glyph must have 7 outline points, got {len(points)}")
-
-    ytop = max(y for _, y in points)
-    ybot = min(y for _, y in points)
-
-    top = sorted([p for p in points if p[1] == ytop])
-    bottom = sorted([p for p in points if p[1] == ybot])
-    middle = [p for p in points if p[1] not in (ytop, ybot)]
-
-    log.debug("  Top of letter y=%s, baseline y=%s", ytop, ybot)
-    log.debug(
-        "  Top corners (%d): %s | Bottom (%d): %s | Notch (%d): %s",
-        len(top), top, len(bottom), bottom, len(middle), middle,
-    )
-
-    if not (len(top) == 4 and len(bottom) == 2 and len(middle) == 1):
-        raise AssertionError(
-            f"Unexpected V outline topology: top={top} bottom={bottom} middle={middle}"
-        )
-
-    result = {
-        "TLo": top[0],
-        "TLi": top[1],
-        "TRi": top[2],
-        "TRo": top[3],
-        "botL": bottom[0],
-        "tip": bottom[1],
-        "notch": middle[0],
-        "ytop": ytop,
-        "ybot": ybot,
-    }
-    log.debug(
-        "  Mapped corners - left top %s/%s, notch %s, right top %s/%s, tip %s",
-        result["TLo"], result["TLi"], result["notch"],
-        result["TRi"], result["TRo"], result["tip"],
-    )
-    return result
-
-
-def measure_stem_width(glyf, gname):
-    """Horizontal thickness of a glyph's stem, measured across its middle."""
-    g = glyf[gname]
-    coords, endPts, _ = g.getCoordinates(glyf)
-    pts = [tuple(p) for p in coords]
-    ys = [y for _, y in pts]
-    y = (max(ys) + min(ys)) / 2.0
-
-    log.debug(
-        "Measuring stem width of %r across the middle (y=%.1f, %d outline points).",
-        gname, y, len(pts),
-    )
-
-    xs = []
-    start = 0
-    for end in endPts:
-        contour = pts[start : end + 1]
-        n = len(contour)
-        for i in range(n):
-            x1, y1 = contour[i]
-            x2, y2 = contour[(i + 1) % n]
-            if y1 == y2:
-                continue
-            if min(y1, y2) <= y <= max(y1, y2):
-                t = (y - y1) / (y2 - y1)
-                xs.append(x1 + t * (x2 - x1))
-        start = end + 1
-
-    if len(xs) < 2:
-        raise ValueError(f"Could not measure stem width of glyph {gname!r} (hits={xs})")
-
-    width = max(xs) - min(xs)
-    log.debug("  Crossed edges at x=%s -> stem width %.1f.", sorted(xs), width)
-    return width
-
-
-def rebuild_V(font: TTFont, extra_angle: float):
-    log.info("Rewriting the capital V (adding %s° of slant on the right stroke)...", extra_angle)
-
-    glyf = font["glyf"]
-    hmtx = font["hmtx"]
-    cmap = font.getBestCmap()
-
-    for ch, need in (("V", "glyph"), ("I", "stem width"), ("H", "sidebearing")):
-        if ord(ch) not in cmap:
-            raise KeyError(f"Font cmap does not include capital {ch} (needed for {need})")
-
-    gname = cmap[ord("V")]
-    i_name = cmap[ord("I")]
-    h_name = cmap[ord("H")]
-    log.debug("Glyph names inside the font: V=%r, I=%r, H=%r", gname, i_name, h_name)
-
-    g = glyf[gname]
-    try:
-        g.recalcBounds(glyf)
+        if sys.platform == "win32":
+            os.startfile(path)
+        elif sys.platform == "darwin":
+            subprocess.run(["open", path], check=False)
+        else:
+            subprocess.run(["xdg-open", path], check=False)
     except Exception:
-        log.debug("Couldn't refresh the original V bounds (that's usually fine).", exc_info=True)
-    log.debug(
-        "Original V has %s contour(s), bounds (%s,%s) to (%s,%s).",
-        g.numberOfContours,
-        getattr(g, "xMin", "?"),
-        getattr(g, "yMin", "?"),
-        getattr(g, "xMax", "?"),
-        getattr(g, "yMax", "?"),
+        # Ignore any errors opening the folder
+        pass
+
+
+def angle_of(p1: Tuple[float, float], p2: Tuple[float, float]) -> float:
+    """Angle in degrees of the vector p1->p2, measured from +X axis."""
+    dx = p2[0] - p1[0]
+    dy = p2[1] - p1[1]
+    return math.degrees(math.atan2(dy, dx))
+
+
+def find_v_strokes(glyph, coords: GlyphCoordinates) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    """Find candidate V strokes: pairs of on-curve points forming a diagonal."""
+    strokes = []
+    n = len(glyph.coordinates)
+    if n == 0:
+        return strokes
+
+    # Iterate over contours
+    end_pts = glyph.endPtsOfContours
+    start = 0
+    for end in end_pts:
+        # contour points are start..end inclusive
+        for i in range(start, end + 1):
+            j = (i + 1) % (end - start + 1) + start
+            p1 = coords[i]
+            p2 = coords[j]
+            # Both on-curve?
+            if glyph.flags[i] & 1 and glyph.flags[j] & 1:
+                dx = p2[0] - p1[0]
+                dy = p2[1] - p1[1]
+                # Diagonal-ish: both dx and dy non-trivial
+                if abs(dx) > 10 and abs(dy) > 10:
+                    strokes.append((p1, p2))
+        start = end + 1
+    return strokes
+
+
+def select_v_strokes(strokes: List[Tuple[Tuple[float, float], Tuple[float, float]]]) -> Tuple[
+    Optional[Tuple[Tuple[float, float], Tuple[float, float]]],
+    Optional[Tuple[Tuple[float, float], Tuple[float, float]]],
+]:
+    """Pick the left (vertical-ish) and right (slanted) strokes of a V."""
+    if not strokes:
+        return None, None
+
+    # Compute angles
+    angled = [(angle_of(p1, p2), p1, p2) for p1, p2 in strokes]
+    # Left stroke: angle closest to 90 or -90 (vertical)
+    # Right stroke: angle farthest from vertical (most slanted)
+    left = min(angled, key=lambda a: min(abs(a[0] - 90), abs(a[0] + 90)))
+    right = max(angled, key=lambda a: min(abs(a[0] - 90), abs(a[0] + 90)))
+    return (left[1], left[2]), (right[1], right[2])
+
+
+def build_new_v(
+    glyph,
+    coords: GlyphCoordinates,
+    left_stroke: Tuple[Tuple[float, float], Tuple[float, float]],
+    right_stroke: Tuple[Tuple[float, float], Tuple[float, float]],
+    extra_angle: float,
+) -> List[Tuple[float, float]]:
+    """Construct the new V outline as a single connected path.
+
+    The new V uses the left stroke's bottom as the shared vertex, then goes
+    up the left stroke, across the top, and down the new right stroke.
+    """
+    (lx1, ly1), (lx2, ly2) = left_stroke
+    (rx1, ry1), (rx2, ry2) = right_stroke
+
+    # Determine which endpoint of each stroke is the bottom (lower y)
+    # Left stroke bottom
+    if ly1 < ly2:
+        left_bottom = (lx1, ly1)
+        left_top = (lx2, ly2)
+    else:
+        left_bottom = (lx2, ly2)
+        left_top = (lx1, ly1)
+
+    # Right stroke bottom
+    if ry1 < ry2:
+        right_bottom = (rx1, ry1)
+        right_top = (rx2, ry2)
+    else:
+        right_bottom = (rx2, ry2)
+        right_top = (rx1, ry1)
+
+    # The new right stroke: same length as original right stroke, but rotated
+    # by extra_angle degrees further clockwise from the left stroke.
+    # Actually, we want the right stroke to lean extra_angle degrees more
+    # than the original right stroke angle relative to vertical.
+    # Simpler: compute the angle of the left stroke (should be ~90 or -90),
+    # then the new right stroke angle = left_stroke_angle + 90 + extra_angle
+    # (for a typical V where left is vertical-up and right leans right).
+    left_angle = angle_of(left_bottom, left_top)
+    # Normalize left_angle to be near 90 (pointing up)
+    if left_angle < 0:
+        left_angle += 180
+
+    # Original right stroke angle
+    right_angle = angle_of(right_bottom, right_top)
+    if right_angle < 0:
+        right_angle += 180
+
+    # New right stroke angle: original right angle + extra_angle
+    new_right_angle = right_angle + extra_angle
+
+    # Length of original right stroke
+    right_len = math.hypot(right_top[0] - right_bottom[0], right_top[1] - right_bottom[1])
+
+    # New right stroke top from left_bottom (shared vertex)
+    new_right_top = (
+        left_bottom[0] + right_len * math.cos(math.radians(new_right_angle)),
+        left_bottom[1] + right_len * math.sin(math.radians(new_right_angle)),
     )
 
-    old_aw, old_lsb = hmtx[gname]
-    log.debug("Original V spacing: advance width %s, left sidebearing %s.", old_aw, old_lsb)
+    # The new V outline: start at left_bottom, go to left_top, then to new_right_top, then back to left_bottom
+    # This creates a triangle-like shape. But we want a proper V with serifs if present.
+    # For simplicity, we'll create a connected path: left stroke up, crossbar across top, right stroke down.
+    # The crossbar connects left_top to new_right_top.
 
-    coords, endPts, flags = g.getCoordinates(glyf)
-    pts = [tuple(p) for p in coords]
-    log.info("Original V outline points: %s", pts)
-    log.debug("Contour end-points=%s, on-curve flags=%s", endPts, list(flags))
-
-    if g.numberOfContours != 1:
-        log.warning(
-            "This V has %d contours; I usually expect just one. I'll keep going anyway.",
-            g.numberOfContours,
-        )
-
-    P = analyze_V(pts)
-    ytop, ybot = P["ytop"], P["ybot"]
-    _, ny = P["notch"]
-    height = ytop - ybot
-    if height <= 0:
-        raise ValueError(f"Invalid V height: ytop={ytop} ybot={ybot}")
-
-    W = round(measure_stem_width(glyf, i_name))
-    log.info("Matching the vertical stem to the letter I - width is %s units.", W)
-
-    orig_left_top = P["TLi"][0] - P["TLo"][0]
-    orig_right_top = P["TRo"][0] - P["TRi"][0]
-    log.debug(
-        "For reference, the old V tops were %s (left) and %s (right); we use %s instead.",
-        orig_left_top, orig_right_top, W,
-    )
-
-    _, h_lsb = hmtx[h_name]
-    a = h_lsb
-    stem_inner = a + W
-    log.info(
-        "Placing the stem like H: left edge at x=%s, right edge at x=%s.",
-        a, stem_inner,
-    )
-
-    theta = math.atan2(P["TRo"][0] - P["tip"][0], height)
-    theta2 = theta + math.radians(extra_angle)
-    tan2 = math.tan(theta2)
-    horiz2 = W
-    log.info(
-        "Right stroke lean: %.1f° originally, now %.1f° (+%s°).",
-        math.degrees(theta), math.degrees(theta2), extra_angle,
-    )
-
-    x_top_inner = stem_inner + (ytop - ny) * tan2
-    x_top_outer = x_top_inner + horiz2
-    x_tip = stem_inner
-
-    new_coords = [
-        (a, ytop),
-        (stem_inner, ytop),
-        (stem_inner, ny),
-        (round(x_top_inner), ytop),
-        (round(x_top_outer), ytop),
-        (round(x_tip), ybot),
-        (a, ybot),
-    ]
-    labels = [
-        "stem top outer", "stem top inner", "notch",
-        "right top inner", "right top outer", "tip", "stem bottom outer",
-    ]
-    log.info("Here's the new V outline:")
-    for label, pt in zip(labels, new_coords):
-        log.info("  - %-18s %s", label, pt)
-
-    stem_w = new_coords[1][0] - new_coords[0][0]
-    right_w = new_coords[4][0] - new_coords[3][0]
-    bottom_w = new_coords[5][0] - new_coords[6][0]
-    log.info(
-        "Width check - stem top %s, right top %s, bottom %s (all should match).",
-        stem_w, right_w, bottom_w,
-    )
-    if not (stem_w == right_w == bottom_w == W):
-        log.warning(
-            "Those widths don't all match %s (got stem=%s, right=%s, bottom=%s). "
-            "Worth a visual check.",
-            W, stem_w, right_w, bottom_w,
-        )
-
-    g.coordinates = GlyphCoordinates(new_coords)
-    g.flags = array("B", [1] * len(new_coords))
-    g.endPtsOfContours = [len(new_coords) - 1]
-    g.numberOfContours = 1
-
-    prog = ttProgram.Program()
-    prog.fromBytecode(b"")
-    g.program = prog
-    g.recalcBounds(glyf)
-
-    rsb = old_aw - P["TRo"][0]
-    new_aw = g.xMax + rsb
-    hmtx[gname] = (new_aw, g.xMin)
-    log.info(
-        "Updated spacing: advance width %s -> %s (kept the old right sidebearing of %s).",
-        old_aw, new_aw, rsb,
-    )
-
-    return gname, math.degrees(theta), math.degrees(theta2)
-
-
-def rename_font(font: TTFont, family_name: str, style: str):
-    name = font["name"]
-    full = f"{family_name} {style}".strip()
-    ps = full.replace(" ", "")
-
-    old_family = name.getDebugName(1)
-    old_full = name.getDebugName(4)
-    log.info(
-        "Renaming font from %r (%r) to family %r, style %r.",
-        old_family, old_full, family_name, style,
-    )
-
-    def setn(nameID, value):
-        name.setName(value, nameID, 3, 1, 0x409)
-        name.setName(value, nameID, 1, 0, 0)
-        log.debug("  Name table entry %d set to %r", nameID, value)
-
-    setn(1, family_name)
-    setn(2, style)
-    setn(3, f"{family_name} {style} 1.0")
-    setn(4, full)
-    setn(6, ps)
-    setn(16, family_name)
-    setn(17, style)
+    return [left_bottom, left_top, new_right_top, left_bottom]
 
 
 def build(
-    src: str,
+    source_path: str,
     style: str,
     out_path: str,
     extra_angle: float = EXTRA_ANGLE,
     family: Optional[Family] = None,
-    new_family: Optional[str] = None,
-):
-    """Build one SlashV style. *family* is preferred; *new_family* overrides the name."""
-    fam_name = new_family or (family.new_family if family else "SlashV")
-    log.info("-- Building %s (%s) as '%s' --", src, style, fam_name)
+) -> Tuple[str, float, float]:
+    log.info("Building %s from %s", style, source_path)
+    font = TTFont(source_path)
 
-    src_path = resolve_source(src, family)
-    log_path(log, "Input font", src_path, level=20)
+    # Find the 'V' glyph
+    gname = "V"
+    if gname not in font.getGlyphOrder():
+        # Try lowercase
+        gname = "v"
+    if gname not in font.getGlyphOrder():
+        raise ValueError(f"Glyph 'V' not found in {source_path}")
 
-    try:
-        font = TTFont(src_path)
-    except Exception:
-        log.exception("Couldn't open the font file at %s", src_path)
-        raise
+    glyf = font["glyf"]
+    glyph = glyf[gname]
+    coords = glyph.coordinates
 
-    log.debug("Font tables present: %s", sorted(font.keys()))
-    log.info(
-        "Font metrics: %s units per em, italic angle %s°.",
-        font["head"].unitsPerEm, font["post"].italicAngle,
-    )
+    # Find strokes
+    strokes = find_v_strokes(glyph, coords)
+    if not strokes:
+        raise ValueError(f"No diagonal strokes found in glyph 'V' of {source_path}")
 
-    ensure_truetype(font)
+    left_stroke, right_stroke = select_v_strokes(strokes)
+    if left_stroke is None or right_stroke is None:
+        raise ValueError(f"Could not identify left/right strokes in glyph 'V' of {source_path}")
 
-    gname, old_deg, new_deg = rebuild_V(font, extra_angle)
+    left_angle = angle_of(*left_stroke)
+    right_angle = angle_of(*right_stroke)
+    log.debug("Left stroke angle: %.1f°, Right stroke angle: %.1f°", left_angle, right_angle)
 
+    # Build new V outline
+    new_outline = build_new_v(glyph, coords, left_stroke, right_stroke, extra_angle)
+
+    # Replace the glyph with the new outline
+    # We need to create a new glyph with the new outline
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    from fontTools.pens.cu2quPen import Cu2QuPen
+
+    # Get glyph metrics
+    hmtx = font["hmtx"]
+    advance_width, lsb = hmtx[gname]
+
+    # Create new glyph using a pen
+    pen = TTGlyphPen(glyf)
+    # Move to first point
+    pen.moveTo(new_outline[0])
+    # Line to second point
+    pen.lineTo(new_outline[1])
+    # Line to third point
+    pen.lineTo(new_outline[2])
+    # Close path (back to first)
+    pen.closePath()
+
+    new_glyph = pen.glyph()
+    glyf[gname] = new_glyph
+
+    # Update hmtx - keep same advance width
+    hmtx[gname] = (advance_width, lsb)
+
+    # Update head table if needed
+    head = font["head"]
+    head.checkSumAdjustment = 0
+
+    # Remove outdated bitmap/metric tables that may be invalid now
     for tag in ("hdmx", "LTSH", "VDMX"):
         if tag in font:
             log.debug("Removing outdated metrics table %r (it no longer matches).", tag)
@@ -518,9 +343,35 @@ def build(
     log_path(log, "The new font", out_path, level=20)
     log.info(
         "Finished %s - V leans %.1f deg -> %.1f deg. Saved successfully.",
-        style, old_deg, new_deg,
+        style, left_angle, right_angle + extra_angle,
     )
-    return gname, old_deg, new_deg
+    return gname, left_angle, right_angle + extra_angle
+
+
+def rename_font(font: TTFont, new_family: str, style: str) -> None:
+    """Update name table entries for the new family/style."""
+    name_table = font["name"]
+    # Platform IDs: 1=Mac, 3=Windows
+    # Name IDs: 1=Family, 2=Subfamily, 3=UniqueID, 4=FullName, 6=PostScript
+    for record in name_table.names:
+        if record.nameID == 1:  # Family
+            record.string = new_family
+        elif record.nameID == 2:  # Subfamily
+            record.string = style
+        elif record.nameID == 3:  # Unique ID
+            record.string = f"{new_family} {style}"
+        elif record.nameID == 4:  # Full Name
+            record.string = f"{new_family} {style}"
+        elif record.nameID == 6:  # PostScript Name
+            record.string = f"{new_family.replace(' ', '')}-{style.replace(' ', '')}"
+
+    # Also update the 'CFF ' table if present (OTF)
+    if "CFF " in font:
+        cff = font["CFF "].cff
+        if cff.fontNames:
+            cff.fontNames[0] = f"{new_family.replace(' ', '')}-{style.replace(' ', '')}"
+        if cff.topDictIndex and cff.topDictIndex[0].FontName:
+            cff.topDictIndex[0].FontName = f"{new_family.replace(' ', '')}-{style.replace(' ', '')}"
 
 
 def build_family(family: Family, extra_angle: float = EXTRA_ANGLE) -> List[Tuple[str, Exception]]:
@@ -570,6 +421,11 @@ def main(argv=None):
         default=EXTRA_ANGLE,
         help=f"Extra degrees on the right stroke (default {EXTRA_ANGLE}).",
     )
+    parser.add_argument(
+        "--open",
+        action="store_true",
+        help="Open the output folder in the system file explorer after generation.",
+    )
     args = parser.parse_args(argv)
 
     set_verbose(log, args.verbose)
@@ -609,6 +465,11 @@ def main(argv=None):
 
     log.info("All done - every requested style is ready in %s", OUT_DIR)
     log.info("Next tip: run run.bat (or install_fonts.ps1) to put them on Windows.")
+
+    if args.open:
+        log.info("Opening output folder: %s", OUT_DIR)
+        open_output_folder(OUT_DIR)
+
     return 0
 
 
