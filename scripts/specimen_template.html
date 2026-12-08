@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="fr-CA">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spécimen SlashV</title>
+<style>
+/*{{FONT_FACES}}*/
+:root {
+  color-scheme: light dark;
+  --bg: #fff; --fg: #1a1a1a; --muted: #5c5c5c; --line: #8a8a8a; --hover: #ececec;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #161616; --fg: #f2f2f2; --muted: #b0b0b0; --line: #7d7d7d; --hover: #2c2c2c; }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto; padding: 24px; max-width: 1200px;
+  background: var(--bg); color: var(--fg); font: 16px/1.4 system-ui, sans-serif;
+}
+h1 { margin: 0 0 24px; font-size: 20px; }
+h2 { margin: 32px 0 12px; font-size: 16px; }
+.controls { display: flex; flex-wrap: wrap; gap: 16px 32px; margin-bottom: 24px; }
+fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+legend, .size label { padding: 0; margin-bottom: 8px; color: var(--muted); font-size: 14px; }
+.options { display: flex; flex-wrap: wrap; gap: 8px; }
+.options label {
+  position: relative; padding: 8px 14px; border: 1px solid var(--line); border-radius: 6px; cursor: pointer;
+}
+.options input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+.options label:hover, #samples button:hover { background: var(--hover); }
+.options label:has(:checked) { background: var(--fg); border-color: var(--fg); color: var(--bg); }
+.options label:has(:focus-visible), :focus-visible { outline: 2px solid #2f7de1; outline-offset: 2px; }
+.size { flex: 1 1 220px; }
+.size label { display: block; }
+.size input { width: 100%; margin: 8px 0; accent-color: var(--fg); }
+#text, #samples button {
+  width: 100%; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--bg); color: var(--fg); overflow-wrap: anywhere;
+}
+#text { display: block; padding: 16px; line-height: 1.25; resize: none; overflow: hidden; }
+#samples { display: grid; gap: 8px; }
+#samples button { padding: 12px 16px; font-size: 28px; line-height: 1.25; text-align: left; cursor: pointer; }
+#error { color: #c62828; }
+@media (prefers-color-scheme: dark) { #error { color: #ff8a80; } }
+</style>
+</head>
+<body>
+<h1>Spécimen SlashV</h1>
+<div class="controls">
+<!--{{STYLES}}-->
+  <div class="size">
+    <label for="size">Taille&nbsp;: <output id="size-value" for="size"></output></label>
+    <input id="size" type="range" min="12" max="240" value="96">
+  </div>
+</div>
+<p id="error" role="alert" hidden>Police introuvable. Gardez ce fichier dans le même dossier que les polices.</p>
+<textarea id="text" aria-label="Texte à essayer" spellcheck="false" rows="1"></textarea>
+<h2>Exemples</h2>
+<div id="samples">
+<!--{{SAMPLES}}-->
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const text = $('text'), size = $('size');
+const radios = [...document.querySelectorAll('input[name="style"]')];
+const samples = [...document.querySelectorAll('#samples button')];
+const defaults = { style: radios[0].value, size: size.defaultValue, text: samples[0].textContent };
+
+function fitText() {
+  text.style.height = 'auto';
+  text.style.height = text.scrollHeight + text.offsetHeight - text.clientHeight + 'px';
+}
+
+function render() {
+  const style = radios.find((r) => r.checked).value;
+  const family = `"${style}", sans-serif`;
+  text.style.fontFamily = family;
+  text.style.fontSize = size.value + 'px';
+  samples.forEach((b) => { b.style.fontFamily = family; });
+  $('size-value').textContent = size.value + ' px';
+  fitText();
+  // The box height depends on the font's metrics, so fit again once it loads.
+  const settle = (failed) => {
+    if (!radios.find((r) => r.value === style).checked) return;
+    $('error').hidden = !failed;
+    fitText();
+  };
+  document.fonts.load(`16px "${style}"`).then(() => settle(false), () => settle(true));
+}
+
+function saveToUrl() {
+  const style = radios.find((r) => r.checked).value;
+  history.replaceState(null, '', '#' + new URLSearchParams({ style, size: size.value, text: text.value }));
+}
+
+function loadFromUrl() {
+  const state = { ...defaults, ...Object.fromEntries(new URLSearchParams(location.hash.slice(1))) };
+  (radios.find((r) => r.value === state.style) || radios[0]).checked = true;
+  size.value = Number(state.size) || defaults.size;
+  text.value = state.text;
+  render();
+}
+
+function update() { render(); saveToUrl(); }
+
+radios.forEach((r) => r.addEventListener('change', update));
+size.addEventListener('input', update);
+text.addEventListener('input', update);
+samples.forEach((b) => b.addEventListener('click', () => { text.value = b.textContent; update(); }));
+addEventListener('resize', fitText);
+addEventListener('hashchange', loadFromUrl);
+loadFromUrl();
+</script>
+</body>
+</html>

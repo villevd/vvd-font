@@ -64,7 +64,12 @@ En ligne de commande :
 python scripts/make_font.py              # les deux familles
 python scripts/make_font.py avantgarde   # AvantGarde seulement
 python scripts/make_font.py adventor     # Adventor seulement
+python scripts/make_font.py --specimen   # ajoute un spécimen interactif
 ```
+
+Avec `--specimen`, ouvrez `fonts/output/specimen.html` dans un navigateur pour
+essayer les polices générées lors de cette exécution : texte, taille et style.
+Gardez le fichier dans le même dossier que les polices.
 
 ### Installation sous Windows
 

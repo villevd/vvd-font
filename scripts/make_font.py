@@ -22,6 +22,7 @@ from fontTools.ttLib.tables import ttProgram
 from fontTools.ttLib.tables._g_l_y_f import GlyphCoordinates
 
 from logutil import log_path, set_verbose, setup_logging
+from specimen import write_specimen
 
 log = setup_logging("make_font")
 
@@ -570,6 +571,11 @@ def main(argv=None):
         default=EXTRA_ANGLE,
         help=f"Extra degrees on the right stroke (default {EXTRA_ANGLE}).",
     )
+    parser.add_argument(
+        "--specimen",
+        action="store_true",
+        help="Also write an interactive specimen.html next to the fonts built in this run.",
+    )
     args = parser.parse_args(argv)
 
     set_verbose(log, args.verbose)
@@ -597,6 +603,23 @@ def main(argv=None):
     all_errors = []
     for key in keys:
         all_errors.extend(build_family(FAMILIES[key], args.angle))
+
+    if args.specimen:
+        failed = {label for label, _ in all_errors}
+        built = {}
+        for key in keys:
+            family = FAMILIES[key]
+            styles = [
+                (v.style, v.out_base)
+                for v in family.variants
+                if f"{key}:{v.source_file}" not in failed
+            ]
+            if styles:
+                built[family.new_family] = styles
+        if built:
+            log_path(log, "The specimen", write_specimen(OUT_DIR, built), level=20)
+        else:
+            log.warning("No font was built, so there is no specimen to write.")
 
     log.info("")
     log.info("-- Summary --")

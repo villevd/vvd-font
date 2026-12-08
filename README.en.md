@@ -64,7 +64,12 @@ From the command line:
 python scripts/make_font.py              # les deux familles
 python scripts/make_font.py avantgarde   # AvantGarde seulement
 python scripts/make_font.py adventor     # Adventor seulement
+python scripts/make_font.py --specimen   # also write an interactive specimen
 ```
+
+With `--specimen`, open `fonts/output/specimen.html` in a browser to try the
+fonts generated in that run: text, size and style. Keep the file in the same
+folder as the fonts.
 
 ### Installation on Windows
 

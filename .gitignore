@@ -13,3 +13,9 @@ fonts/input/avantgarde/*.ttf
 fonts/input/avantgarde/*.otf
 fonts/input/avantgarde/*.TTF
 fonts/input/avantgarde/*.OTF
+
+# tokenade — per-project cache / scaffold flag / dedup refs
+.tokenade/
+
+# tokenade — legacy per-project embedding model cache (now global)
+.fastembed_cache/
