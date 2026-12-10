@@ -307,6 +307,40 @@ def measure_stem_width(glyf, gname):
     return width
 
 
+def glyph_metrics(glyf, hmtx, gname) -> dict:
+    """Snapshot of the metrics worth comparing before/after a glyph edit."""
+    g = glyf[gname]
+    g.recalcBounds(glyf)
+    if g.isComposite():
+        coords, end_pts, _ = g.getCoordinates(glyf)
+        contours, points = len(end_pts), len(coords)
+    else:
+        contours = max(g.numberOfContours, 0)
+        points = len(g.coordinates) if contours else 0
+    bbox = tuple(getattr(g, k, 0) for k in ("xMin", "yMin", "xMax", "yMax"))
+    return {
+        "advance": hmtx[gname][0],
+        "bbox": bbox,
+        "contours": contours,
+        "points": points,
+    }
+
+
+def format_metrics_comparison(before: dict, after: dict) -> List[str]:
+    """One aligned line per metric: name, before, after, and the change."""
+    def bbox_str(b):
+        return "({}, {}, {}, {})".format(*b)
+
+    lines = [f"  {'metric':<14}{'original':>24}{'modified':>24}  change"]
+    for key, label in (("advance", "advance width"), ("contours", "contours"), ("points", "points")):
+        b, a = before[key], after[key]
+        lines.append(f"  {label:<14}{b:>24}{a:>24}  {a - b:+}")
+    b, a = before["bbox"], after["bbox"]
+    delta = ", ".join(f"{y - x:+}" for x, y in zip(b, a))
+    lines.append(f"  {'bbox':<14}{bbox_str(b):>24}{bbox_str(a):>24}  ({delta})")
+    return lines
+
+
 def rebuild_V(font: TTFont, extra_angle: float):
     log.info("Rewriting the capital V (adding %s° of slant on the right stroke)...", extra_angle)
 
@@ -324,10 +358,7 @@ def rebuild_V(font: TTFont, extra_angle: float):
     log.debug("Glyph names inside the font: V=%r, I=%r, H=%r", gname, i_name, h_name)
 
     g = glyf[gname]
-    try:
-        g.recalcBounds(glyf)
-    except Exception:
-        log.debug("Couldn't refresh the original V bounds (that's usually fine).", exc_info=True)
+    before = glyph_metrics(glyf, hmtx, gname)
     log.debug(
         "Original V has %s contour(s), bounds (%s,%s) to (%s,%s).",
         g.numberOfContours,
@@ -437,6 +468,10 @@ def rebuild_V(font: TTFont, extra_angle: float):
         "Updated spacing: advance width %s -> %s (kept the old right sidebearing of %s).",
         old_aw, new_aw, rsb,
     )
+
+    log.info("V metrics, original vs modified:")
+    for line in format_metrics_comparison(before, glyph_metrics(glyf, hmtx, gname)):
+        log.info(line)
 
     return gname, math.degrees(theta), math.degrees(theta2)
 
