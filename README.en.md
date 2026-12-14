@@ -38,6 +38,9 @@ rewrites the `V` glyph as follows:
 The Adventor OTFs (CFF) are automatically converted to TrueType before
 modification.
 
+Each generated font comes with an image comparing the original V with the
+modified one, e.g. `fonts/output/AvantGardeSlashV-Book-comparison.png`.
+
 ## Requirements
 
 - Python 3.10+
@@ -78,7 +81,7 @@ powershell -ExecutionPolicy Bypass -File scripts/install_fonts.ps1 -Family Adven
 ```
 fonts/input/avantgarde/           AvantGarde d'origine (*.ttf gitignorés)
 fonts/input/tex-gyre-adventor/    TeX Gyre Adventor + licence GUST
-fonts/output/                     TTF générés
+fonts/output/                     TTF générés + comparaisons avant/après (PNG)
 scripts/                          Générateur, installateur, aperçus
 images/                           PNG pour le README
 ```

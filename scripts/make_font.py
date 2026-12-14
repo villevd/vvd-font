@@ -20,6 +20,7 @@ from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.tables import ttProgram
 from fontTools.ttLib.tables._g_l_y_f import GlyphCoordinates
+from PIL import Image, ImageDraw, ImageFont
 
 from logutil import log_path, set_verbose, setup_logging
 
@@ -33,6 +34,9 @@ OUT_DIR = os.path.join(FONTS_ROOT, "output")
 
 # Default extra slant (degrees) past each face's original right-stroke angle.
 EXTRA_ANGLE = 8.0
+
+# Text sample shown in each <font>-comparison.png.
+COMPARISON_TEXT = "VAL-D'OR"
 
 # Back-compat for older preview scripts that imported SRC_DIR.
 SRC_DIR = os.path.join(SOURCE_ROOT, "avantgarde")
@@ -467,6 +471,35 @@ def rename_font(font: TTFont, family_name: str, style: str):
     setn(17, style)
 
 
+def render_comparison(src_path: str, out_path: str) -> str:
+    """Draw original vs modified V side by side; save it next to *out_path*."""
+    margin, gap = 80, 120
+    columns = [
+        ("original", src_path, "#9aa0a6"),
+        ("SlashV", out_path, "#111111"),
+    ]
+    label_font = ImageFont.truetype(src_path, 36)
+    fonts = [
+        (ImageFont.truetype(path, 480), ImageFont.truetype(path, 160))
+        for _, path, _ in columns
+    ]
+    col_w = math.ceil(max(text.getlength(COMPARISON_TEXT) for _, text in fonts))
+
+    img = Image.new("RGB", (2 * margin + 2 * col_w + gap, 820), "white")
+    d = ImageDraw.Draw(img)
+    for i, ((label, _, ink), (big, text)) in enumerate(zip(columns, fonts)):
+        x = margin + i * (col_w + gap)
+        # Baseline anchors keep both columns aligned whatever the font metrics.
+        d.text((x, 100), label, fill="#0aa06e", font=label_font, anchor="ls")
+        d.text((x, 510), "V", fill=ink, font=big, anchor="ls")
+        d.text((x, 730), COMPARISON_TEXT, fill=ink, font=text, anchor="ls")
+
+    png_path = os.path.splitext(out_path)[0] + "-comparison.png"
+    img.save(png_path, optimize=True)
+    log_path(log, "Comparison image", png_path, level=20)
+    return png_path
+
+
 def build(
     src: str,
     style: str,
@@ -520,6 +553,7 @@ def build(
         "Finished %s - V leans %.1f deg -> %.1f deg. Saved successfully.",
         style, old_deg, new_deg,
     )
+    render_comparison(src_path, out_path)
     return gname, old_deg, new_deg
 
 
